@@ -91,9 +91,10 @@ class AdvancedWorker(threading.Thread):
             
             if task_item:
                 _, _, task_id, fn = task_item
+                if not self.pool._try_start_task(task_id, self.worker_id):
+                    continue
                 self.current_task = task_id
                 self.current_task_start = time.time()
-                self.pool._set_task_state(task_id, TaskState.RUNNING, self.worker_id)
                 
                 try:
                     result = fn()
@@ -116,7 +117,8 @@ class AdvancedWorker(threading.Thread):
         while True:
             try:
                 _, _, task_id, fn = self.task_queue.get_nowait()
-                self.pool._set_task_state(task_id, TaskState.RUNNING, self.worker_id)
+                if not self.pool._try_start_task(task_id, self.worker_id):
+                    continue
                 try:
                     result = fn()
                     self.pool._set_task_result(task_id, result)
@@ -202,21 +204,22 @@ class ScalableThreadPool:
         
         return task_id
     
-    def _set_task_state(self, task_id, state, worker_id=None):
-        """Update task state"""
+    def _try_start_task(self, task_id, worker_id):
+        """Atomically claim a queued task, skipping cancelled futures."""
         with self.tasks_lock:
-            if task_id in self.tasks:
-                task = self.tasks[task_id]
-                task["state"] = state
-                task["worker_id"] = worker_id
-                
-                if state == TaskState.RUNNING:
-                    task["start_time"] = time.time()
-                elif state in [TaskState.COMPLETED, TaskState.FAILED]:
-                    task["end_time"] = time.time()
-                    if task["start_time"]:
-                        task["execution_time"] = task["end_time"] - task["start_time"]
-    
+            task = self.tasks.get(task_id)
+            if task is None or task["state"] not in (TaskState.QUEUED, TaskState.CANCELLED):
+                return False
+            # This also notifies Future waiters when a cancelled task is dequeued.
+            if not task["future"].set_running_or_notify_cancel():
+                task["state"] = TaskState.CANCELLED
+                return False
+
+            task["state"] = TaskState.RUNNING
+            task["worker_id"] = worker_id
+            task["start_time"] = time.time()
+            return True
+
     def _set_task_result(self, task_id, result):
         """Set successful task result"""
         with self.tasks_lock:
@@ -258,8 +261,9 @@ class ScalableThreadPool:
         with self.tasks_lock:
             if task_id in self.tasks:
                 task = self.tasks[task_id]
-                if task["state"] == TaskState.QUEUED:
+                if task["state"] == TaskState.QUEUED and task["future"].cancel():
                     task["state"] = TaskState.CANCELLED
+                    task["end_time"] = time.time()
                     return True
         return False
     
